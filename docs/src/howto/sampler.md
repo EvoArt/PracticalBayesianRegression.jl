@@ -32,6 +32,58 @@ parameters, or a funnel between a group-level standard deviation and its
 effects when there are few groups or little data per group. Tighter priors
 on the standard deviations often help.
 
+If the groups are instead large, so that the data say a lot about each one,
+try [centred effects](@ref centred-effects).
+
+## [Centred group-level effects](@id centred-effects)
+
+By default group-level effects are sampled in brms's non-centred form: the
+sampler works with standard normal variables, and the effects are those times
+the standard deviation. That suits few observations per group. When each group
+has many, the standard deviation, the intercept and every group's variable have
+to move together to leave the effects where the data put them. The sampler then
+takes many small steps, and the intercept, the standard deviations and the
+coefficients of group-level predictors mix slowly (low effective sample sizes,
+R-hat above 1.01).
+
+`centred = true` samples each group's total instead: its effect plus the
+intercept, the group-level predictors and the effects of any larger group it
+belongs to.
+
+```julia
+fit = brm(@bf(y ~ x + (1 | site)), df; centred = true)
+```
+
+To centre only some terms, name their grouping factors, as they appear in the
+`sd_<name>__` parameters. A typical case is many well-observed sites within a
+few regions:
+
+```julia
+fit = brm(@bf(y ~ x + (1 | site) + (1 + x | region)), df; centred = ["site"])
+```
+
+How much it helps depends on how well the data determine each group. In a
+binomial model of 17,105 pairs among some 750 communities in 5 studies,
+`(1 + x | study) + (1 | mm(i, j))`, the non-centred form ran into the maximum
+tree depth on every iteration (1023 steps per draw). Centring the communities
+took about 250 steps per draw, and the effective sample size of the
+coefficient of `x` per draw rose fourfold. With 60 binary observations in each of 30
+groups, it took about 1.8 times fewer steps.
+
+Multi-membership terms are named by their factors run together:
+`(1 | mm(i, j))` is `"mmij"`.
+
+- The model, its priors, the parameter names and the posterior are the same
+  either way: the draws are stored as the usual effects `r_<name>[level,term]`. Only the sampling changes, so fits can be compared directly.
+- Centre terms with many observations per level. Keep the default for terms
+  with few levels or little data per level, where the centred form has the
+  funnel that causes divergent transitions.
+- It applies to the package's own sampler. With `sampler = :advancedhmc` and the
+  approximate algorithms, centred terms are sampled as plain effects around zero.
+- Model binaries and the code from `turing_code` and `pb_code` are written in
+  the non-centred form. (For a centred fit, the last two fall back to the
+  package's own log density.)
+
 ## Maximum tree depth
 
 If many iterations hit the maximum tree depth (see

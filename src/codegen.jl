@@ -283,6 +283,7 @@ function _cg_check(ld::GLMDensity)
                 !any(q -> q isa ScalarDpar && q.idx == p.hs.sigma[], ld.preds) &&
                 _cg_unsupported("horseshoe autoscale with a predicted sigma")
             isempty(p.mi) || _cg_unsupported("mi() predictors")
+            any(gb -> gb.centred, p.groups) && _cg_unsupported("centred group-level effects")
             for (j, lb) in enumerate(p.b_lb)
                 isflat(p.b_priors[j]) && lb == -Inf && isfinite(p.b_ub[j]) &&
                     _cg_unsupported("flat priors with only an upper bound")

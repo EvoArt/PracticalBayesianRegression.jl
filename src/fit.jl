@@ -75,6 +75,13 @@ is sampled with NUTS: 4 chains of 2000 iterations, the first half warm-up.
 - `max_depth = 10`: the maximum tree depth (brms's `max_treedepth`).
 - `metric = :diag`: the mass matrix adapted during warm-up, `:diag` or
   `:dense` (see the sampler guide).
+- `centred = false`: the parameterisation of the group-level effects. `false` is
+  brms's non-centred form (standard normal variables times the standard
+  deviation); `true` samples each level's total instead (its effect plus the
+  intercept, predictors and coarser groups it shares), which is faster when the
+  data say a lot about each level. A grouping factor's name, or a vector of
+  them, centres only those terms: `centred = ["site"]`. The posterior is the
+  same either way (see the sampler guide).
 - `init = 2.0`: initial values are drawn uniformly from `(-init, init)` on the
   unconstrained scale.
 - `threads = true`: run the chains in parallel when Julia has more than one
@@ -103,24 +110,24 @@ function brm(formula, data; family=gaussian(), prior=PriorSpec[], chains::Int=4,
              warmup::Int=iter ÷ 2, thin::Int=1, seed=nothing, sampler=:nuts, delta=0.8,
              max_depth::Int=10, metric::Symbol=:diag, init=2.0, threads::Bool=true,
              T::Type{<:AbstractFloat}=Float64, sample_prior=:no, data2=nothing, mi::Symbol=:auto,
-             algorithm::Symbol=:sampling, ndraws::Int=1000)
+             algorithm::Symbol=:sampling, ndraws::Int=1000, centred=false)
     fb = formula isa MVFormula ? formula : bf(formula)
     # inference barrier: a run-time branch to the multivariate path made every
     # univariate fit infer it (and, through it, the approximate algorithms)
     _is_mv(fb) && return Base.inferencebarrier(_brm_mv)(fb, data; family, prior, chains, iter, warmup, thin, seed,
                                                         sampler, delta, max_depth, metric, init, threads, T,
-                                                        sample_prior, mi, algorithm, ndraws)
+                                                        sample_prior, mi, algorithm, ndraws, centred)
     iter > warmup || throw(ArgumentError("iter must exceed warmup"))
     mi in (:auto, :sample) || throw(ArgumentError("mi must be :auto (integrate missing values out where exact) or :sample (brms)"))
     ld, info = build_model(formula, data; family=family, prior=prior, T=T, sample_prior=sample_prior, data2=data2,
-                           mi_mode=mi)
+                           mi_mode=mi, centred=centred)
     fit = sample_model(ld, info; chains, iter, warmup, thin, seed, sampler, delta, max_depth, metric, init, threads,
                        algorithm, ndraws)
     Symbol(sample_prior) === :yes && (fit = _with_prior_draws(fit, seed))
     merge!(fit.call, Dict{Symbol,Any}(:formula => formula, :data => data, :family => family, :prior => prior,
         :chains => chains, :iter => iter, :warmup => warmup, :thin => thin, :sampler => sampler,
         :delta => delta, :max_depth => max_depth, :metric => metric, :init => init, :threads => threads, :T => T,
-        :sample_prior => sample_prior, :algorithm => algorithm))
+        :sample_prior => sample_prior, :algorithm => algorithm, :centred => centred))
     return fit
 end
 
@@ -167,13 +174,15 @@ function _sample_core(ld, ::Type{T}; chains::Int=4, iter::Int=2000, warmup::Int=
                       init=2.0, threads::Bool=true) where {T}
     seed0 = seed === nothing ? rand(Random.RandomDevice(), UInt32) : seed
     nkeep = (iter - warmup) ÷ thin
+    # centred group-level terms: NUTS samples each level's total (centring.jl)
+    shears = sampler === :nuts ? _shears(ld, T) : _Shear{T}[]
     run = c -> begin
         # (seed, chain) hashed together: `seed0 + c` made seed s chain c the same
         # stream as seed s + 1 chain c - 1, so "different seeds" shared chains
         rng = Random.Xoshiro(hash((seed0, c)))
         θ0 = _initial_values(ld, rng, init, T)
         _run_chain(fresh_workspace(ld), sampler, nkeep, warmup, thin, θ0, rng, T(delta), max_depth;
-                   metric=metric)
+                   metric=metric, shears=shears)
     end
     results = if threads && Threads.nthreads() > 1 && chains > 1
         # One BLAS thread per chain while chains run in parallel: otherwise
@@ -218,8 +227,19 @@ function _initial_values(ld, rng, init, T)
                         "on the unconstrained scale); try a smaller `init`"))
 end
 
-function _run_chain(ld, sampler, nkeep, nwarm, thin, θ0, rng, delta, max_depth; metric=:diag)
+function _run_chain(ld, sampler, nkeep, nwarm, thin, θ0, rng, delta, max_depth; metric=:diag,
+                    shears=())
     t0 = time()
+    if sampler === :nuts && !isempty(shears)
+        sh = _fresh.(shears)
+        dr, st = nuts_chain(_ShearedGradient(ld, sh, copy(θ0)), _shear!(sh, copy(θ0)), nkeep, nwarm; delta=delta,
+                            max_depth=max_depth, thin=thin, metric=metric, rng=rng)
+        x = similar(θ0)                            # (the model's precision, whatever dr's)
+        for c in eachcol(dr)
+            c .= _unshear!(sh, copyto!(x, c))
+        end
+        return (draws=dr, stats=st, ndiv=round(Int, sum(st["divergent__"])), time=time() - t0)
+    end
     if sampler === :nuts
         # the package's own allocation-free NUTS (nuts.jl): Stan's algorithm
         gradf! = (g, x) -> logdensity_and_gradient!(g, ld, x)

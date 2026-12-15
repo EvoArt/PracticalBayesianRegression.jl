@@ -7,6 +7,8 @@
 #     eta_d = offset + Intercept_d + Xc_d * b_d + sum_groups Z * r[group]
 #     r     = diag(sd) * L * z          (z ~ N(0, 1), non-centred, as brms)
 #
+# (with `centred`, θ holds r itself and sd, L enter through its prior instead)
+#
 # and a likelihood that is a sum over observations of a function of
 # (y_i, eta_mu_i, eta_sigma_i, ...). That structure is why no AD is needed:
 #
@@ -91,11 +93,16 @@ struct GroupBlock{T}
     # gr(g, cov = A) (brms): known covariance among the levels; r = diag(sd) L Z Lcov'
     # with Lcov = chol(A) (J x J; 0 x 0 = none), the Kronecker product brms forms
     Lcov::Matrix{T}
+    # centred parameterisation: θ[z] holds r itself, r_j ~ N(0, diag(sd) L L' diag(sd))
+    # (scaled by dfm_j for student effects). Same posterior as the non-centred form,
+    # different geometry: better when the data inform each level well.
+    centred::Bool
+    Pcov::Matrix{T}          # inv(A), for a centred gr(cov = A) block (0 x 0 otherwise)
 end
 function GroupBlock{T}(label, idx, levels, Z, coefs, sd, corr, z, sd_priors, lkj;
                        rows=1:size(Z, 2), role=0, sid=0, jlabels=String[], bylevel="", sdsfx="",
                        mmJ=zeros(Int, 0, 0), mmW=zeros(T, 0, 0), mmZ=nothing, df=0, udf=1:0, df_prior=flat(),
-                       Lcov=zeros(T, 0, 0)) where {T}
+                       Lcov=zeros(T, 0, 0), centred=false, Pcov=zeros(T, 0, 0)) where {T}
     Zm = Matrix{T}(Z)
     unit = size(Zm, 2) == 1 && all(isone, Zm) && isempty(mmJ)
     # mm(): one Z per member (the block's Z for each unless mmc() gives its own)
@@ -105,7 +112,15 @@ function GroupBlock{T}(label, idx, levels, Z, coefs, sd, corr, z, sd_priors, lkj
         mmZt[:, :, m] .= permutedims(mmZ === nothing ? Zm : mmZ[m])
     end
     return GroupBlock{T}(label, idx, levels, Zm, permutedims(Zm), unit, coefs, sd, corr, z, sd_priors, lkj,
-                         rows, role, sid, jlabels, bylevel, sdsfx, mmJ, T.(mmW), mmZt, df, udf, df_prior, Matrix{T}(Lcov))
+                         rows, role, sid, jlabels, bylevel, sdsfx, mmJ, T.(mmW), mmZt, df, udf, df_prior, Matrix{T}(Lcov),
+                         centred, Matrix{T}(Pcov))
+end
+# the same block with centred effects. Built here, not in the constructor, so that the
+# inverse stays out of the trimmed binaries (always non-centred)
+function _centre(gb::GroupBlock{T}) where {T}
+    Li = _hascov(gb) ? inv(LowerTriangular(Float64.(gb.Lcov))) : zeros(0, 0)
+    old = ntuple(i -> getfield(gb, i), fieldcount(GroupBlock{T}) - 2)
+    return GroupBlock{T}(old..., true, Matrix{T}(Li' * Li))
 end
 _hascov(gb::GroupBlock) = !isempty(gb.Lcov)
 _student(gb::GroupBlock) = gb.df > 0
@@ -600,6 +615,11 @@ function _group_forward!(gw::GroupWS, gb::GroupBlock, θ)
     _owns(gb) || return nothing
     gb.role == 1 && fill!(gw.G, zero(eltype(gw.G)))     # members accumulate into it
     q, J = _q(gb), _J(gb)
+    if gb.centred
+        copyto!(gw.R, view(θ, gb.z))
+        _has_corr(gb) && _cholcorr!(gw.L, view(θ, gb.corr))     # for the prior, in the pullback
+        return nothing
+    end
     if _has_corr(gb)
         _cholcorr!(gw.L, view(θ, gb.corr))
         _lz!(gw.M, gw.L, θ, gb.z)
@@ -857,6 +877,7 @@ function _group_pullback!(g, gb::GroupBlock, gw::GroupWS{T}, w, θ) where {T}
         end
     end
     _closes(gb) || return zero(T)
+    gb.centred && return _centred_pullback!(g, gb, gw, θ)
     lp = zero(T)
     if _student(gb)
         # r[:, j] = dfm_j * r0[:, j]: d/d dfm_j = G[:, j]' r0[:, j] = G[:, j]' R[:, j] / dfm_j,
@@ -919,6 +940,113 @@ function _group_pullback!(g, gb::GroupBlock, gw::GroupWS{T}, w, θ) where {T}
         zk = θ[k]
         g[k] -= zk
         lp -= zk * zk / 2
+    end
+    return lp
+end
+
+# The reverse pass of a centred block: d loglik / d r (in gw.G) is already the
+# gradient of θ[z]; what is left is the prior of r given sd, L, dfm (and cov = A).
+# With Y = diag(1/sd) r diag(1/dfm), W = inv(L) Y and V = W inv(A),
+#
+#     lp = -sum(W .* V) / 2 - J sum_k log(sd_k L_kk) - q sum_j log dfm_j
+#
+# and with U = inv(L)' V:  dlp/dY = -U,  dlp/dL = U W' - J diag(1 / L_kk).
+# gw.M holds Y, gw.G W, gw.B V (cov only) and gw.R U: r is not needed again
+# before the next forward pass.
+function _centred_pullback!(g, gb::GroupBlock, gw::GroupWS{T}, θ) where {T}
+    q, J = _q(gb), _J(gb)
+    Y, W, U, L = gw.M, gw.G, gw.R, gw.L
+    cor, stu = _has_corr(gb), _student(gb)
+    lp = zero(T)
+    o = first(gb.z) - 1
+    @inbounds for i in eachindex(W)
+        g[o + i] += W[i]
+    end
+    dfv = stu ? 1 + exp(θ[gb.df]) : one(T)
+    @inbounds for j in 1:J
+        im = stu ? 1 / sqrt(dfv * exp(θ[gb.udf[j]])) : one(T)
+        for k in 1:q
+            Y[k, j] = θ[o + (j - 1) * q + k] * exp(-θ[gb.sd[k]]) * im
+        end
+    end
+    copyto!(W, Y)
+    if cor
+        @inbounds for j in 1:J, k in 1:q
+            s = W[k, j]
+            for i in 1:(k - 1)
+                s -= L[k, i] * W[i, j]
+            end
+            W[k, j] = s / L[k, k]
+        end
+    end
+    if _hascov(gb)
+        mul!(gw.B, W, gb.Pcov)
+        copyto!(U, gw.B)
+    else
+        copyto!(U, W)
+    end
+    quad = zero(T)
+    @inbounds for i in eachindex(W)
+        quad += W[i] * U[i]
+    end
+    lp -= quad / 2
+    if cor
+        @inbounds for j in 1:J, k in q:-1:1
+            s = U[k, j]
+            for i in (k + 1):q
+                s -= L[i, k] * U[i, j]
+            end
+            U[k, j] = s / L[k, k]
+        end
+        A = gw.A
+        fill!(A, zero(T))
+        @inbounds for j in 1:J, i in 1:q, k in i:q
+            A[k, i] += U[k, j] * W[i, j]
+        end
+        @inbounds for k in 1:q
+            A[k, k] -= J / L[k, k]
+            lp -= J * log(L[k, k])
+        end
+        lp += _corr_value_grad!(gw.gc, A, view(θ, gb.corr), q, gb.lkj)
+        @inbounds for (n, k) in enumerate(gb.corr)
+            g[k] += gw.gc[n]
+        end
+    end
+    @inbounds for k in 1:q
+        u = θ[gb.sd[k]]
+        s = exp(u)
+        uy = zero(T)
+        for j in 1:J
+            uy += U[k, j] * Y[k, j]
+        end
+        v, d = prior_kernel_grad(gb.sd_priors[k], s)
+        g[gb.sd[k]] += uy - J + s * d + 1         # +1: log-Jacobian of exp
+        lp += v + u - J * u
+    end
+    gdf = zero(T)
+    @inbounds for j in 1:J
+        im = one(T)
+        if stu
+            # d lp / d log dfm_j = sum_k U Y - q; log dfm_j = (log df + log udf_j) / 2
+            kk = gb.udf[j]; v = θ[kk]
+            im = 1 / sqrt(dfv * exp(v))
+            t = -T(q)
+            for k in 1:q
+                t += U[k, j] * Y[k, j]
+            end
+            g[kk] += t / 2 - dfv / 2 + exp(-v) / 2
+            gdf += t / (2dfv) - T(_LOG2) / 2 - digamma(dfv / 2) / 2 - v / 2
+            lp += -dfv / 2 * T(_LOG2) - loggamma(dfv / 2) - dfv / 2 * v - exp(-v) / 2 - q * (log(dfv) + v) / 2
+        end
+        for k in 1:q
+            g[o + (j - 1) * q + k] -= U[k, j] * exp(-θ[gb.sd[k]]) * im
+        end
+    end
+    if stu
+        u = θ[gb.df]
+        vd, dd = prior_kernel_grad(gb.df_prior, dfv)
+        g[gb.df] += (gdf + dd) * (dfv - 1) + 1      # +1: log-Jacobian u
+        lp += vd + u
     end
     return lp
 end
@@ -1104,12 +1232,32 @@ LogDensityProblems.logdensity_and_gradient(ld::GLMDensity{F,P,W,T}, θ::Abstract
 
 function _group_R(gb::GroupBlock, θ)
     q, J = _q(gb), _J(gb)
+    gb.centred && return reshape(θ[gb.z], q, J)
     sd = exp.(θ[gb.sd])
     zmat = reshape(θ[gb.z], q, J)
     M = _has_corr(gb) ? first(_cholcorr(θ[gb.corr], q)) * zmat : zmat
     _hascov(gb) && (M = M * transpose(gb.Lcov))
     _student(gb) || return sd .* M
     return (sd .* M) .* last(_dfm(gb, θ))'
+end
+
+# log p(r | sd, L, dfm) of a centred block, without its 2π and log det A constants
+function _centred_prior(gb::GroupBlock, θ)
+    q, J = _q(gb), _J(gb)
+    W = reshape(θ[gb.z], q, J) ./ exp.(θ[gb.sd])
+    lp = -J * sum(θ[gb.sd])
+    if _student(gb)
+        dfm = last(_dfm(gb, θ))
+        W = W ./ dfm'
+        lp -= q * sum(log, dfm)
+    end
+    if _has_corr(gb)
+        L = first(_cholcorr(θ[gb.corr], q))
+        W = LowerTriangular(L) \ W
+        lp -= J * sum(k -> log(L[k, k]), 1:q)
+    end
+    _hascov(gb) && return lp - sum(W .* (W * gb.Pcov)) / 2
+    return lp - sum(abs2, W) / 2
 end
 
 function _eta_generic(p::LinPred, θ, N)
@@ -1212,8 +1360,12 @@ function _prior_generic(p::LinPred, θ)
             L, lj = _cholcorr(θ[gb.corr], _q(gb))
             lp += lj + lkj_logpdf_chol(L, gb.lkj)
         end
-        for k in gb.z
-            lp -= θ[k]^2 / 2
+        if gb.centred
+            lp += _centred_prior(gb, θ)
+        else
+            for k in gb.z
+                lp -= θ[k]^2 / 2
+            end
         end
         _student(gb) && (lp += _udf_prior(gb, θ))
     end

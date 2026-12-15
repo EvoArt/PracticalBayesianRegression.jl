@@ -53,6 +53,8 @@ function _pred_const(p::LinPred, ld)
         end
         _has_corr(gb) && (c += _lkj_lognorm(_q(gb), gb.lkj))
         c -= _HALF_LOG_2PI * length(gb.z)
+        # a centred block's prior is on r: the density drops log det of cov = A
+        gb.centred && _hascov(gb) && (c -= _q(gb) * sum(j -> log(gb.Lcov[j, j]), 1:_J(gb)))
     end
     for sb in p.smooths
         c += _prior_const(sb.sds_prior, "a smooth's sds") - _HALF_LOG_2PI * length(sb.zs)

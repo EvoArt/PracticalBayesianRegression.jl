@@ -50,7 +50,9 @@ The default priors are brms's, including their dependence on the data:
 
 Group-level effects are non-centred, `r = diag(sd) * L * z` with standard
 normal `z` and the Cholesky factor `L` of their correlation matrix, as in
-brms's Stan code. Correlation matrices use Stan's transform to the
+brms's Stan code. The `centred` keyword of [`brm`](@ref) centres
+chosen terms instead; the posterior is the same (see
+[Centred group-level effects](@ref centred-effects)). Correlation matrices use Stan's transform to the
 unconstrained scale, ordinal thresholds Stan's ordered transform, simplexes
 Stan's stick-breaking transform. Families use brms's parameterisations (for
 example the mean and standard deviation, rather than the location and scale,

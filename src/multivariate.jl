@@ -392,7 +392,7 @@ end
 # --- building ------------------------------------------------------------------------
 
 """
-    build_mv_model(formula, data; family=gaussian(), prior=PriorSpec[], T=Float64)
+    build_mv_model(formula, data; family=gaussian(), prior=PriorSpec[], T=Float64, centred=false)
         -> (MVDensity, Vector{ModelInfo})
 
 The multivariate counterpart of [`build_model`](@ref). `family` is one family
@@ -400,7 +400,7 @@ for every response or a vector with one per response; priors apply to every
 response unless given `resp = "name"`.
 """
 function build_mv_model(formula, data; family=gaussian(), prior=PriorSpec[], T::Type{<:AbstractFloat}=Float64,
-                        sample_prior=:no, mi::Symbol=:auto)
+                        sample_prior=:no, mi::Symbol=:auto, centred=false)
     mvf = _mvformula(formula)
     K = length(mvf.forms)
     K >= 2 || throw(ArgumentError("a multivariate model needs at least two responses"))
@@ -468,6 +468,8 @@ function build_mv_model(formula, data; family=gaussian(), prior=PriorSpec[], T::
     end
     take(n) = (r = next[]:(next[] + n - 1); next[] += n; r)
     _finish_shared!(nothing, reg, nothing, nothing, nothing, nothing, T, take)
+    # (after the IDs' blocks exist; all responses at once, so a name in any one of them is known)
+    _centre_groups!(LinPred[p for (ld, _) in built for p in _linpreds(ld.preds)], centred)
     # mi(x): point each term at the imputed values of x's own response
     if !isempty(mivars)
         rescor && throw(ArgumentError("mi() models need set_rescor(false), as in brms"))
@@ -601,10 +603,11 @@ function _brm_mv(formula, data; family=gaussian(), prior=PriorSpec[], chains::In
                  warmup::Int=iter ÷ 2, thin::Int=1, seed=nothing, sampler=:nuts, delta=0.8,
                  max_depth::Int=10, metric::Symbol=:diag, init=2.0, threads::Bool=true,
                  T::Type{<:AbstractFloat}=Float64, sample_prior=:no, mi::Symbol=:auto,
-                 algorithm::Symbol=:sampling, ndraws::Int=1000)
+                 algorithm::Symbol=:sampling, ndraws::Int=1000, centred=false)
     iter > warmup || throw(ArgumentError("iter must exceed warmup"))
     sampler === :nuts || throw(ArgumentError("multivariate models use the package's NUTS (sampler = :nuts)"))
-    mv, infos = build_mv_model(formula, data; family=family, prior=prior, T=T, sample_prior=sample_prior, mi=mi)
+    mv, infos = build_mv_model(formula, data; family=family, prior=prior, T=T, sample_prior=sample_prior, mi=mi,
+                               centred=centred)
     algorithm === :sampling || ((iter, warmup, thin) = (ndraws, 0, 1))
     draws_, results, name = algorithm === :sampling ?
         _sample_core(mv, T; chains, iter, warmup, thin, seed, sampler, delta, max_depth, metric, init, threads) :
@@ -618,7 +621,7 @@ function _brm_mv(formula, data; family=gaussian(), prior=PriorSpec[], chains::In
     _warn_divergences(results)
     call = Dict{Symbol,Any}(:formula => formula, :data => data, :family => family, :prior => prior,
                             :chains => chains, :iter => iter, :warmup => warmup, :thin => thin, :seed => seed,
-                            :metric => metric, :T => T)
+                            :metric => metric, :T => T, :centred => centred)
     return BrmsMVFit(mv, mv.resp, views, chain, draws_, name, iter, warmup, thin, times, call)
 end
 
