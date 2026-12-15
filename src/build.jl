@@ -262,7 +262,7 @@ _complete(v) = map(!ismissing, v)
 # --- building ----------------------------------------------------------------
 
 """
-    build_model(formula, data; family=gaussian(), prior=PriorSpec[], T=Float64)
+    build_model(formula, data; family=gaussian(), prior=PriorSpec[], T=Float64, centred=false)
         -> (GLMDensity, ModelInfo)
 
 Construct the log density of a brms-style model without sampling it. `data`
@@ -271,10 +271,12 @@ the element type of the parameter vector and of the stored design matrices
 (use `Float32` for a single-precision sampling path). `sample_prior=:only`
 drops the likelihood (brms's `sample_prior = "only"`): the fit is then a
 draw from the prior, and its posterior_predict is the prior predictive.
+`centred` chooses the group-level terms sampled in the centred
+parameterisation, as in [`brm`](@ref).
 """
 function build_model(formula, data; family=gaussian(), prior=PriorSpec[], T::Type{<:AbstractFloat}=Float64,
                      sample_prior=:no, next::Base.RefValue{Int}=Ref(1), shared_ids=nothing, resp::String="",
-                     data2=nothing, mi_mode::Symbol=:auto, mi_marg=Set{String}())
+                     data2=nothing, mi_mode::Symbol=:auto, mi_marg=Set{String}(), centred=false)
     f = bf(formula)
     # (a multivariate build filters each response's rows itself and passes resp)
     haskey(f.extra, :subset) && resp == "" &&
@@ -604,6 +606,7 @@ function build_model(formula, data; family=gaussian(), prior=PriorSpec[], T::Typ
             push!(ordered, preds[j].intercept)
         end
     end
+    _centre_groups!(_linpreds(preds), centred)
     pinned, pinvals = _constant_pins(preds)
     isempty(intersect(pinned, ordered)) ||
         throw(ArgumentError("a constant() prior on an ordered mixture intercept is not supported"))
@@ -769,6 +772,23 @@ function _constant_pins(preds)
         end
     end
     return idx, val
+end
+
+# brm's `centred` keyword: false, true (every group-level term), or the name(s) of
+# the grouping factors to centre, as they appear in the sd_<name>__ parameters
+function _centre_groups!(lps, centred)
+    centred === false && return nothing
+    names = centred === true ? nothing : centred isa Union{AbstractString,Symbol} ? [string(centred)] : string.(collect(centred))
+    labels = unique(String[gb.label for p in lps for gb in p.groups])
+    if names !== nothing
+        bad = setdiff(names, labels)
+        isempty(bad) || throw(ArgumentError("centred: no grouping factor named $(join(repr.(bad), ", ")) in the model (" *
+                                            (isempty(labels) ? "it has no group-level terms" : "it has $(join(repr.(labels), ", "))") * ")"))
+    end
+    for p in lps, (j, gb) in enumerate(p.groups)
+        gb.centred || (names === nothing || gb.label in names) && (p.groups[j] = _centre(gb))
+    end
+    return nothing
 end
 
 # allocate every shared-ID group block: one sd vector, one correlation and one

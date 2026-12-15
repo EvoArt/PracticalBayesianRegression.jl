@@ -67,6 +67,7 @@ include("gev.jl")
 include("contcens.jl")   # log-cdfs of the continuous families (cens / trunc)
 include("timecov.jl")
 include("build.jl")
+include("centring.jl")     # centred group-level effects: the change of variables NUTS samples in
 include("nuts.jl")
 include("fit.jl")
 include("approx.jl")
