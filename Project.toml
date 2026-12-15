@@ -1,6 +1,6 @@
 name = "PracticalBayesianRegression"
 uuid = "3622129f-02c2-4cbe-8b24-efc8a7759a86"
-version = "0.2.2"
+version = "0.2.3"
 authors = ["Arthur Newbury <arn203@exeter.ac.uk>"]
 
 [deps]
